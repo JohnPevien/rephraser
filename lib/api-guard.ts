@@ -31,6 +31,18 @@ function clientIp(req: Request): string {
   return req.headers.get('x-real-ip')?.trim() || 'unknown';
 }
 
+/** 403 unless the call comes from this app's own pages; browsers always send Origin on POST. */
+export function checkSameOrigin(req: Request): Response | null {
+  // req.url always says localhost under `next start`, so prefer Host.
+  const host = req.headers.get('host') ?? new URL(req.url).host;
+  try {
+    if (new URL(req.headers.get('origin') ?? '').host === host) return null;
+  } catch {
+    // Missing or malformed Origin: refuse below.
+  }
+  return new Response('Forbidden', { status: 403 });
+}
+
 /** 429 response when the caller IP is over budget, else null. */
 export function checkRateLimit(req: Request): Response | null {
   const now = Date.now();

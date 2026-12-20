@@ -3,6 +3,7 @@ import {
   assertSentence,
   assertVibe,
   checkRateLimit,
+  checkSameOrigin,
   readJsonBody,
   toErrorResponse,
 } from '@/lib/api-guard';
@@ -19,6 +20,9 @@ export default async function handler(req: Request): Promise<Response> {
   if (req.method !== 'POST') {
     return new Response('Method not allowed', { status: 405 });
   }
+
+  const originError = checkSameOrigin(req);
+  if (originError) return originError;
 
   const limited = checkRateLimit(req);
   if (limited) return limited;

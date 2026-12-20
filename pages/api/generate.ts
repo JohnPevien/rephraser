@@ -3,6 +3,7 @@ import {
   assertSentence,
   assertVibe,
   checkRateLimit,
+  readJsonBody,
   toErrorResponse,
 } from '@/lib/api-guard';
 
@@ -23,7 +24,9 @@ export default async function handler(req: Request): Promise<Response> {
   if (limited) return limited;
 
   try {
-    const body = await req.json();
+    const parsed = await readJsonBody(req);
+    if ('error' in parsed) return parsed.error;
+    const body = parsed.body as { vibe?: unknown; sentence?: unknown } | null;
 
     if (!body) {
       return new Response('No prompt in the request', { status: 400 });

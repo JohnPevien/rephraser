@@ -5,6 +5,9 @@ const RATE_LIMIT_WINDOW_MS = 60_000;
 const MAX_BUCKETS_BEFORE_SWEEP = 10_000;
 
 export const MAX_SENTENCE_CHARS = 500;
+// 500 chars at a worst-case 6 bytes each (4-byte UTF-8 or \uXXXX escape) is
+// 3000 bytes, plus the JSON envelope; 4096 cannot reject an allowed body.
+const MAX_BODY_BYTES = 4096;
 
 // Tones offered by components/ToneSelector.tsx ('casual' is the page default).
 const ALLOWED_VIBES: Record<string, true> = {
@@ -23,25 +26,32 @@ const buckets = new Map<string, { count: number; resetAt: number }>();
 export class ValidationError extends Error {}
 
 function clientIp(req: Request): string {
-  const forwarded = req.headers.get('x-forwarded-for');
-  if (forwarded) {
-    const first = forwarded.split(',')[0]?.trim();
-    if (first) return first;
-  }
-  return 'unknown';
+  // x-real-ip is set by the platform (Vercel overwrites client values);
+  // x-forwarded-for's first entry is client-controlled, so ignore it.
+  return req.headers.get('x-real-ip')?.trim() || 'unknown';
 }
 
 /** 429 response when the caller IP is over budget, else null. */
 export function checkRateLimit(req: Request): Response | null {
   const now = Date.now();
   const ip = clientIp(req);
-  if (buckets.size > MAX_BUCKETS_BEFORE_SWEEP) {
-    buckets.forEach((bucket, key) => {
-      if (now >= bucket.resetAt) buckets.delete(key);
-    });
-  }
   const bucket = buckets.get(ip);
   if (!bucket || now >= bucket.resetAt) {
+    if (bucket) {
+      // Renewal: delete then set so the bucket moves to the back.
+      buckets.delete(ip);
+    } else {
+      // New key at the cap: evict from the front. Insertion order is
+      // expiry order (one shared window), so expired entries go first,
+      // then the oldest if still at the cap. O(1) amortised, no scan.
+      while (buckets.size >= MAX_BUCKETS_BEFORE_SWEEP) {
+        const oldestKey = buckets.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldest = buckets.get(oldestKey);
+        buckets.delete(oldestKey);
+        if (oldest && now < oldest.resetAt) break;
+      }
+    }
     buckets.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
     return null;
   }
@@ -54,6 +64,46 @@ export function checkRateLimit(req: Request): Response | null {
     });
   }
   return null;
+}
+
+/**
+ * Read and JSON-parse the request body, stopping as soon as it exceeds
+ * maxBytes. Returns 413 when over the cap (without reading the rest) and
+ * 400 for malformed JSON, matching the errors req.json() used to produce.
+ */
+export async function readJsonBody(
+  req: Request,
+  maxBytes: number = MAX_BODY_BYTES,
+): Promise<{ body: unknown } | { error: Response }> {
+  const reader = req.body?.getReader();
+  if (!reader) {
+    return { error: new Response('Invalid request body', { status: 400 }) };
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      return {
+        error: new Response('Payload too large', { status: 413 }),
+      };
+    }
+    chunks.push(value);
+  }
+  const buf = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    buf.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  try {
+    return { body: JSON.parse(new TextDecoder().decode(buf)) };
+  } catch {
+    return { error: new Response('Invalid request body', { status: 400 }) };
+  }
 }
 
 /** Throw ValidationError unless the sentence is a non-empty string within the cap. */
